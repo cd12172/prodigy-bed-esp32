@@ -1,0 +1,74 @@
+# Shared by bed.yaml (BLE) and bed_classic.yaml (Bluetooth Classic):
+# board, network, Home Assistant API, and the bed command table.
+
+substitutions:
+  name: bed
+  friendly_name: Bed
+
+  # --- commands (ASCII). UNVERIFIED placeholders ------------------------------
+  cmd_flat: "MEM 0"
+  cmd_memory_1: "MEM 1"
+  cmd_memory_2: "MEM 2"
+  cmd_memory_3: "MEM 3"
+  cmd_memory_4: "MEM 4"
+  cmd_stop: "STOP"
+  cmd_vibe_head_prefix: "MVI 0:"   # + level 0..10
+  cmd_vibe_foot_prefix: "MVI 1:"   # + level 0..10
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  # Must be an original ESP32 (WROOM/WROVER) for Bluetooth Classic; the S3,
+  # C3 and C6 are BLE-only.
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+api:
+  encryption:
+    key: !secret api_key
+  # Exposed in HA as esphome.bed_left_send_ascii etc. Lets you try commands
+  # from Developer Tools -> Actions without reflashing.
+  # For a single bed, delete the right_* actions.
+  actions:
+    - action: left_send_ascii
+      variables:
+        command: string
+      then:
+        - script.execute:
+            id: left_send_ascii
+            command: !lambda "return command;"
+    - action: left_send_hex
+      variables:
+        hex: string
+      then:
+        - script.execute:
+            id: left_send_hex
+            hex: !lambda "return hex;"
+    - action: right_send_ascii
+      variables:
+        command: string
+      then:
+        - script.execute:
+            id: right_send_ascii
+            command: !lambda "return command;"
+    - action: right_send_hex
+      variables:
+        hex: string
+      then:
+        - script.execute:
+            id: right_send_hex
+            hex: !lambda "return hex;"

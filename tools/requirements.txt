@@ -1,1 +1,2 @@
-bleak>=0.22
+bleak>=0.22      # BLE subcommands
+pyserial>=3.5    # optional: `spp COMx` and serial port listing

@@ -5,13 +5,21 @@ Run from a laptop within Bluetooth range of the bed. The bed controller only
 accepts one BLE connection at a time, so force-close the phone app (or turn the
 phone's Bluetooth off) before connecting from here.
 
+If the bed is BLE:
   python bedtool.py scan                    # find the bed, note its address
   python bedtool.py dump   <address>        # list every service/characteristic
   python bedtool.py listen <address>        # print every notification
   python bedtool.py repl   <address>        # interactive: send commands, watch replies
 
-Everything printed by listen/repl is also appended to captures/session-*.txt
-so that experiments are not lost.
+If the bed is Bluetooth Classic (serial port profile). Pair it in the OS
+Bluetooth settings first:
+  python bedtool.py classic                 # list paired devices and serial ports
+  python bedtool.py spp <MAC>               # serial console, probes RFCOMM channels 1-30
+  python bedtool.py spp <MAC> -c 1          # ... or a known channel
+  python bedtool.py spp COM5                # ... or the paired COM port (needs pyserial)
+
+Everything printed by listen/repl/spp is also appended to
+captures/session-*.txt so that experiments are not lost.
 """
 
 from __future__ import annotations
@@ -19,10 +27,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import inspect
 import pathlib
+import re
+import socket
+import subprocess
 import sys
+import threading
+import time
 
-from bleak import BleakClient, BleakScanner
+try:  # only needed for the BLE subcommands
+    from bleak import BleakClient, BleakScanner
+except ImportError:  # pragma: no cover
+    BleakClient = BleakScanner = None
+
+MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 
 CAPTURE_DIR = pathlib.Path(__file__).resolve().parent.parent / "captures"
 EOLS = {"none": b"", "cr": b"\r", "lf": b"\n", "crlf": b"\r\n"}
@@ -221,6 +240,167 @@ async def cmd_repl(args: argparse.Namespace) -> None:
         log("# session end")
 
 
+# ------------------------------------------------------------ Bluetooth Classic
+def cmd_classic(_args: argparse.Namespace) -> None:
+    """List paired Bluetooth devices and serial ports known to the OS."""
+    if sys.platform == "win32":
+        ps = ("Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | "
+              "ForEach-Object { $_.InstanceId + '|' + $_.FriendlyName }")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, check=False).stdout
+        seen = {}
+        for line in out.splitlines():
+            inst, _, name = line.partition("|")
+            m = re.search(r"DEV_([0-9A-F]{12})", inst.upper())
+            if not m:
+                continue
+            mac = ":".join(m.group(1)[i:i + 2] for i in range(0, 12, 2))
+            kind = "BLE" if inst.upper().startswith("BTHLE") else "Classic"
+            seen.setdefault((mac, kind), name)
+        if not seen:
+            print("No paired Bluetooth devices. Pair the bed in Settings -> "
+                  "Bluetooth & devices first.")
+        for (mac, kind), name in sorted(seen.items()):
+            print(f"{mac}  {kind:7s}  {name}")
+    else:
+        print("Paired devices:  bluetoothctl devices Paired")
+        print("Discover:        bluetoothctl scan on   (classic devices show a "
+              "'Class:' line in `bluetoothctl info <MAC>`)")
+        print("Serial channels: sdptool browse <MAC>")
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        print("\n(pip install pyserial to also list serial ports)")
+        return
+    print("\nSerial ports:")
+    for p in list_ports.comports():
+        print(f"  {p.device}  {p.description}  {p.hwid}")
+
+
+class SppLink:
+    """A serial stream to the bed: RFCOMM socket (MAC) or OS serial port."""
+
+    def __init__(self, target: str, channel: int | None, baud: int):
+        self.sock = None
+        self.ser = None
+        if MAC_RE.match(target):
+            if not hasattr(socket, "AF_BLUETOOTH"):
+                raise SystemExit("This Python has no Bluetooth socket support; "
+                                 "use the paired serial port instead.")
+            channels = [channel] if channel else range(1, 31)
+            for ch in channels:
+                s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM,
+                                  socket.BTPROTO_RFCOMM)
+                s.settimeout(6)
+                try:
+                    s.connect((target.replace("-", ":"), ch))
+                except OSError as exc:
+                    print(f"  channel {ch}: {exc}")
+                    s.close()
+                    continue
+                s.settimeout(0.3)
+                self.sock = s
+                self.desc = f"{target} rfcomm channel {ch}"
+                return
+            raise SystemExit("No RFCOMM channel accepted a connection. Is the "
+                             "bed paired, and the phone app closed?")
+        import serial  # pyserial
+
+        self.ser = serial.Serial(target, baud, timeout=0.3)
+        self.desc = target
+
+    def recv(self) -> bytes:
+        if self.sock:
+            try:
+                data = self.sock.recv(1024)
+            except (socket.timeout, TimeoutError):
+                return b""
+            if not data:
+                raise ConnectionError("closed by remote")
+            return data
+        return self.ser.read(1024)
+
+    def send(self, data: bytes) -> None:
+        if self.sock:
+            self.sock.sendall(data)
+        else:
+            self.ser.write(data)
+
+    def close(self) -> None:
+        (self.sock or self.ser).close()
+
+
+SPP_HELP = """\
+  a <text>      send ASCII text (plus --eol terminator)
+  h <hex>       send raw bytes, e.g.  h 04 02 00 00 00 01
+  rep <n> <ms> a|h <payload>   repeat a send n times, ms apart
+  # <note>      write a note into the capture log
+  q             quit"""
+
+
+def cmd_spp(args: argparse.Namespace) -> None:
+    log = Log(not args.no_log)
+    eol = EOLS[args.eol]
+    link = SppLink(args.target, args.channel, args.baud)
+    log(f"# connected {link.desc}")
+    alive = threading.Event()
+    alive.set()
+
+    def reader() -> None:
+        while alive.is_set():
+            try:
+                data = link.recv()
+            except Exception as exc:  # noqa: BLE001
+                if alive.is_set():
+                    log(f"# link lost: {exc}")
+                alive.clear()
+                return
+            if data:
+                # A serial stream has no packet boundaries: one frame may
+                # arrive split across several lines here, or several in one.
+                log(f"<- {fmt(data)}")
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def send(kind: str, payload: str) -> None:
+        if kind == "a":
+            data = payload.encode("ascii", "replace") + eol
+        else:
+            data = bytes.fromhex(payload.replace("0x", "").replace(",", " "))
+        link.send(data)
+        log(f"-> {fmt(data)}")
+
+    print(SPP_HELP)
+    while alive.is_set():
+        try:
+            line = input("bed> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not line:
+            continue
+        op, _, rest = line.partition(" ")
+        rest = rest.strip()
+        try:
+            if op == "q":
+                break
+            elif op in ("a", "h"):
+                send(op, rest)
+            elif op == "rep":
+                n, ms, kind, payload = rest.split(" ", 3)
+                for _ in range(int(n)):
+                    send(kind, payload)
+                    time.sleep(int(ms) / 1000)
+            elif op == "#":
+                log(f"# NOTE {rest}")
+            else:
+                print(SPP_HELP)
+        except Exception as exc:  # noqa: BLE001 - keep the session alive
+            print(f"error: {exc}")
+    alive.clear()
+    link.close()
+    log("# session end")
+
+
 # --------------------------------------------------------------------------- main
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
@@ -253,9 +433,26 @@ def main() -> None:
             c.add_argument("--eol", choices=EOLS, default="none",
                            help="terminator appended to ASCII sends (default none)")
 
+    c = sub.add_parser("classic", help="list paired Bluetooth devices / serial ports")
+    c.set_defaults(func=cmd_classic)
+
+    c = sub.add_parser("spp", help="Bluetooth Classic serial console")
+    c.add_argument("target", help="MAC address, or a serial port (COM5, /dev/rfcomm0)")
+    c.add_argument("-c", "--channel", type=int, help="RFCOMM channel (default: probe 1-30)")
+    c.add_argument("--baud", type=int, default=9600, help="only for serial ports")
+    c.add_argument("--eol", choices=EOLS, default="none",
+                   help="terminator appended to ASCII sends (default none)")
+    c.add_argument("--no-log", action="store_true", help="do not write captures/")
+    c.set_defaults(func=cmd_spp)
+
     args = p.parse_args()
     try:
-        asyncio.run(args.func(args))
+        if inspect.iscoroutinefunction(args.func):
+            if BleakClient is None:
+                sys.exit("BLE commands need bleak:  pip install -r tools/requirements.txt")
+            asyncio.run(args.func(args))
+        else:
+            args.func(args)
     except KeyboardInterrupt:
         sys.exit(0)
 

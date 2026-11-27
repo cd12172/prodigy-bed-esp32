@@ -3,6 +3,35 @@
 Working document. Nothing here is confirmed until it has a tick in the
 "Verified" column, made against the actual bed.
 
+## First question: BLE or Bluetooth Classic?
+
+Working assumption (owner's belief, not yet confirmed): **Bluetooth Classic**,
+serial port profile. Settle it before anything else, because the tools and the
+firmware variant differ.
+
+| Observation | Points to |
+|---|---|
+| Bed has to be paired in the phone's / PC's system Bluetooth settings, maybe with a PIN (0000 / 1234) | Classic |
+| Windows shows it under Bluetooth devices and creates a "Standard Serial over Bluetooth link" COM port | Classic |
+| `bedtool.py classic` lists it as `Classic`; `bedtool.py spp <MAC>` connects | Classic |
+| Only the app finds it; it never appears in system Bluetooth settings | BLE |
+| `bedtool.py scan` lists it; `bedtool.py dump <address>` shows a GATT table | BLE |
+| The official app works on an iPhone without the bed appearing in iOS Bluetooth settings | BLE |
+
+Result: _TODO_
+
+If Classic, also record:
+
+| Item | Value |
+|---|---|
+| Pairing PIN | _TODO_ |
+| RFCOMM channel (`bedtool.py spp` prints the one that connected) | _TODO_ |
+| Does the bed send anything unprompted after connect? | _TODO_ |
+
+The leads further down were written for BLE. Over Classic the same command
+vocabulary might be sent as a plain serial stream, or the protocol might be
+entirely different; the UUIDs do not apply.
+
 ## Device identity
 
 | Item | Value |
@@ -57,13 +86,11 @@ and string as a guess, and compare with the GATT dump before sending anything.
 - Fixed-length binary frames, one bit per remote button; motion commands must
   be repeated while the "button" is held.
 
-### Neither matches?
+### Neither matches, or the bed is Classic?
 
-- If the bed never shows up in a BLE scan, the module may be Bluetooth
-  Classic (serial port profile) rather than BLE. An original ESP32 can still
-  do that, but not through ESPHome's `ble_client`; the firmware would need a
-  custom component.
-- Otherwise capture what the phone app sends (below).
+Try the Lead A strings in `bedtool.py spp` with each `--eol` setting, then
+capture what the phone app sends (below). The same HCI snoop log works for
+Classic: in Wireshark filter on `btspp` or `rfcomm` instead of `btatt`.
 
 ## Capturing the official app (Android)
 

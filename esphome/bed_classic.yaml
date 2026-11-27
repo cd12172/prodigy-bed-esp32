@@ -1,0 +1,33 @@
+# Bluetooth Classic variant: one ESP32 <-> two Leggett & Platt Prodigy 2.0
+# bases over the serial port profile (SPP), using the local bt_spp_client
+# component in components/. If the bed is BLE, use bed.yaml instead.
+#
+# STATUS: scaffold. The bt_spp_client component has never been compiled or
+# run; MACs and command strings are placeholders (see docs/protocol.md).
+# Requires an original ESP32 (not S3/C3/C6).
+#
+#   esphome run esphome/bed_classic.yaml
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+# MACs from `bedtool.py classic`. bed_channel 0 = find the serial channel via
+# SDP; set it to the channel `bedtool.py spp` connected on to skip that step.
+# For a single bed, delete the two `right` entries and the right_* actions in
+# packages/base.yaml.
+packages:
+  base: !include packages/base.yaml
+  left: !include
+    file: packages/bed_entities.yaml
+    vars: { bed_id: left, bed_name: "Left" }
+  left_link: !include
+    file: packages/transport_classic.yaml
+    vars: { bed_id: left, bed_mac: "00:00:00:00:00:01", bed_channel: "0", bed_pin: "0000" }
+  right: !include
+    file: packages/bed_entities.yaml
+    vars: { bed_id: right, bed_name: "Right" }
+  right_link: !include
+    file: packages/transport_classic.yaml
+    vars: { bed_id: right, bed_mac: "00:00:00:00:00:02", bed_channel: "0", bed_pin: "0000" }
