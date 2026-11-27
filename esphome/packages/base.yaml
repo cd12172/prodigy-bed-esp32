@@ -1,23 +1,50 @@
-# Shared by bed.yaml (BLE) and bed_classic.yaml (Bluetooth Classic):
-# board, network, Home Assistant API, and the bed command table.
+# Board, network, Home Assistant API, and the button words shared by every bed.
+# Words are from docs/protocol.md ("Confirmed commands").
 
 substitutions:
   name: bed
   friendly_name: Bed
 
-  # --- commands (ASCII). UNVERIFIED placeholders ------------------------------
-  cmd_flat: "MEM 0"
-  cmd_memory_1: "MEM 1"
-  cmd_memory_2: "MEM 2"
-  cmd_memory_3: "MEM 3"
-  cmd_memory_4: "MEM 4"
-  cmd_stop: "STOP"
-  cmd_vibe_head_prefix: "MVI 0:"   # + level 0..10
-  cmd_vibe_foot_prefix: "MVI 1:"   # + level 0..10
+  # --- hold-to-move motors (confirmed) ---------------------------------------
+  word_head_up: "0x00000001"
+  word_head_down: "0x00000002"
+  word_feet_up: "0x00000004"
+  word_feet_down: "0x00000008"
+  word_pillow_up: "0x00000010"
+  word_pillow_down: "0x00000020"
+  # --- presets (confirmed) ---------------------------------------------------
+  word_memory_1: "0x00001000"
+  word_memory_2: "0x00002000"
+  word_memory_3: "0x00004000"   # probably the remote's Snore button
+  word_memory_4: "0x00008000"
+  word_flat: "0x08000000"
+  # --- light and vibration ---------------------------------------------------
+  word_light: "0x00020000"         # toggle (confirmed)
+  word_vibe_head_up: "0x00000800"  # one step (confirmed)
+  word_vibe_head_down: "0x00800000"
+  word_vibe_foot_up: "0x00000400"  # one step (partly confirmed)
+  word_vibe_foot_down: "0x01000000"
+  word_vibe_wave: "0x10000000"     # wave step (partly confirmed)
+  # --- UNTESTED --------------------------------------------------------------
+  # A button frame sent during a preset stops the bed, but which word is a
+  # harmless "stop" when nothing is moving is not known. 0x00040000 is the
+  # dummy the public Okin notes use for this on the Prodigy CE.
+  word_stop: "0x00040000"
+
+  nudge_frames: "10"   # motor buttons in HA move for this many 100 ms frames
 
 esphome:
   name: ${name}
   friendly_name: ${friendly_name}
+  includes:
+    - okin.h
+  on_boot:
+    priority: 600   # before Wi-Fi starts
+    then:
+      - lambda: |-
+          // "Setup hotspot at boot" on: open the hotspot a few seconds after
+          // boot when Wi-Fi has not connected by then, not after a minute.
+          wifi::global_wifi_component->set_ap_timeout(id(hotspot_at_boot).state ? 3000 : 60000);
 
 esp32:
   # Must be an original ESP32 (WROOM/WROVER) for Bluetooth Classic; the S3,
@@ -29,46 +56,100 @@ esp32:
 logger:
   level: DEBUG
 
+# No Wi-Fi details, keys or passwords are built in (owner's choice: no secrets
+# file). The Wi-Fi network is entered on the device's own page and stored on
+# the ESP32. The API and OTA are open to anyone on the home network.
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  # If the home Wi-Fi cannot be joined for a minute, the ESP32 opens its own
+  # hotspot. Join it and browse to http://192.168.4.1 to use the bed buttons
+  # or to enter different Wi-Fi details.
+  # The hotspot is open (no password) so that any device can join for setup;
+  # it only exists while the home Wi-Fi is unreachable.
+  # How soon it opens is set at boot by the "Setup hotspot at boot" switch.
+  ap:
+    ssid: "Bed Setup"
+    ap_timeout: 1min
+
+captive_portal:
+
+# Built-in web page with every entity grouped per bed, on the home
+# network (http://bed.local) and on the fallback hotspot.
+web_server:
+  port: 80
+  version: 3   # newer standard ESPHome page: labelled buttons, groups, touch
+  # Serve the page's script from the ESP32 itself. The default fetches it from
+  # the internet, which the fallback hotspot does not have: the page then
+  # shows no buttons and does not update.
+  local: true
+  sorting_groups:
+    - id: setup_group
+      name: "Setup"
+      sorting_weight: 90
+
+# --- Wi-Fi setup from the bed page -------------------------------------------
+# Type the network name and password, press "Join Wi-Fi". Works on the hotspot
+# page (http://192.168.4.1) without relying on the captive portal's scan list.
+text:
+  - platform: template
+    id: wifi_ssid_entry
+    name: "Wi-Fi name"
+    mode: text
+    optimistic: true
+    max_length: 32
+    entity_category: config
+    web_server: { sorting_group_id: setup_group, sorting_weight: 1 }
+  - platform: template
+    id: wifi_password_entry
+    name: "Wi-Fi password"
+    mode: password
+    optimistic: true
+    max_length: 64
+    entity_category: config
+    web_server: { sorting_group_id: setup_group, sorting_weight: 2 }
+
+button:
+  - platform: template
+    name: "Join Wi-Fi"
+    icon: mdi:wifi-plus
+    entity_category: config
+    web_server: { sorting_group_id: setup_group, sorting_weight: 3 }
+    on_press:
+      - text_sensor.template.publish: { id: wifi_join_result, state: "trying..." }
+      - wifi.configure:
+          ssid: !lambda "return id(wifi_ssid_entry).state;"
+          password: !lambda "return id(wifi_password_entry).state;"
+          save: true
+          timeout: 30s
+          on_connect:
+            - text_sensor.template.publish: { id: wifi_join_result, state: "joined" }
+          on_error:
+            - text_sensor.template.publish: { id: wifi_join_result, state: "failed - check name and password" }
+
+switch:
+  - platform: template
+    id: hotspot_at_boot
+    name: "Setup hotspot at boot"
+    icon: mdi:access-point
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    web_server: { sorting_group_id: setup_group, sorting_weight: 6 }
+
+text_sensor:
+  - platform: template
+    id: wifi_join_result
+    name: "Join Wi-Fi result"
+    entity_category: diagnostic
+    web_server: { sorting_group_id: setup_group, sorting_weight: 4 }
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      web_server: { sorting_group_id: setup_group, sorting_weight: 5 }
+    ssid:
+      name: "Wi-Fi network"
+      web_server: { sorting_group_id: setup_group, sorting_weight: 5 }
 
 ota:
   - platform: esphome
-    password: !secret ota_password
 
 api:
-  encryption:
-    key: !secret api_key
-  # Exposed in HA as esphome.bed_left_send_ascii etc. Lets you try commands
-  # from Developer Tools -> Actions without reflashing.
-  # For a single bed, delete the right_* actions.
-  actions:
-    - action: left_send_ascii
-      variables:
-        command: string
-      then:
-        - script.execute:
-            id: left_send_ascii
-            command: !lambda "return command;"
-    - action: left_send_hex
-      variables:
-        hex: string
-      then:
-        - script.execute:
-            id: left_send_hex
-            hex: !lambda "return hex;"
-    - action: right_send_ascii
-      variables:
-        command: string
-      then:
-        - script.execute:
-            id: right_send_ascii
-            command: !lambda "return command;"
-    - action: right_send_hex
-      variables:
-        hex: string
-      then:
-        - script.execute:
-            id: right_send_hex
-            hex: !lambda "return hex;"

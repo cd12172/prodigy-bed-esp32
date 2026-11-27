@@ -1,33 +1,58 @@
-# Bluetooth Classic variant: one ESP32 <-> two Leggett & Platt Prodigy 2.0
-# bases over the serial port profile (SPP), using the local bt_spp_client
-# component in components/. If the bed is BLE, use bed.yaml instead.
+# One ESP32 <-> up to two Leggett & Platt Prodigy 2.0 bases ("LP BED CONTROL")
+# over Bluetooth Classic serial (SPP), using the local bt_spp_client component.
+# Protocol and confirmed commands: docs/protocol.md.
 #
-# STATUS: scaffold. The bt_spp_client component has never been compiled or
-# run; MACs and command strings are placeholders (see docs/protocol.md).
+# STATUS: not yet flashed or run against a bed.
 # Requires an original ESP32 (not S3/C3/C6).
 #
 #   esphome run esphome/bed_classic.yaml
+#
+# Finding and pairing beds: each slot below searches for a device named
+# "LP BED CONTROL", takes the first one no other slot has, remembers it in
+# flash, and retries the connection every 10 s. The bed only accepts a new
+# pairing for a few minutes after a power cycle, so power-cycle the bed while
+# the ESP32 is running. Keep the iOS app and any other paired computer
+# disconnected: the bed takes one connection. Which bed lands in which slot
+# depends on which is found first; "forget bed" frees a slot. On the owner's
+# board Bed 1 is Chris's bed and Bed 2 is Karen's. They are renamed in Home
+# Assistant, which keys on these names: do not rename the slots here.
+#
+# Control without Home Assistant: http://bed.local, or the "Bed Setup" hotspot
+# (http://192.168.4.1) when the home Wi-Fi is unreachable.
 
 external_components:
   - source:
       type: local
       path: components
 
-# MACs from `bedtool.py classic`. bed_channel 0 = find the serial channel via
-# SDP; set it to the channel `bedtool.py spp` connected on to skip that step.
-# For a single bed, delete the two `right` entries and the right_* actions in
-# packages/base.yaml.
 packages:
   base: !include packages/base.yaml
-  left: !include
+  bed1: !include
     file: packages/bed_entities.yaml
-    vars: { bed_id: left, bed_name: "Left" }
-  left_link: !include
-    file: packages/transport_classic.yaml
-    vars: { bed_id: left, bed_mac: "00:00:00:00:00:01", bed_channel: "0", bed_pin: "0000" }
-  right: !include
+    vars: { bed_id: bed1, bed_name: "Bed 1" }
+  bed2: !include
     file: packages/bed_entities.yaml
-    vars: { bed_id: right, bed_name: "Right" }
-  right_link: !include
-    file: packages/transport_classic.yaml
-    vars: { bed_id: right, bed_mac: "00:00:00:00:00:02", bed_channel: "0", bed_pin: "0000" }
+    vars: { bed_id: bed2, bed_name: "Bed 2" }
+
+# To pin a slot to one bed, add  mac_address: "AA:BB:CC:DD:EE:FF"  to its block
+# (keep real addresses out of this public repo).
+bt_spp_client:
+  - id: bed1_spp
+    channel: 1          # RFCOMM channel found from the laptop
+    authenticate: true  # the bed refuses unpaired connections
+    on_connect:
+      - binary_sensor.template.publish: { id: bed1_connected, state: true }
+    on_disconnect:
+      - binary_sensor.template.publish: { id: bed1_connected, state: false }
+    on_data:
+      - lambda: id(bed1_rx)->execute(std::string(x.begin(), x.end()));
+
+  - id: bed2_spp
+    channel: 1
+    authenticate: true
+    on_connect:
+      - binary_sensor.template.publish: { id: bed2_connected, state: true }
+    on_disconnect:
+      - binary_sensor.template.publish: { id: bed2_connected, state: false }
+    on_data:
+      - lambda: id(bed2_rx)->execute(std::string(x.begin(), x.end()));

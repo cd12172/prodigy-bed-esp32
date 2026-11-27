@@ -1,159 +1,111 @@
 # prodigy-bed-esp32
 
-ESP32 firmware that talks Bluetooth to a **Leggett & Platt Prodigy 2.0**
-adjustable bed base and exposes it to **Home Assistant**: buttons for flat and
-memory positions, vibration control, and (if the bed reports it) head and foot
-position sensors.
+ESP32 firmware (ESPHome) that controls **Leggett & Platt Prodigy 2.0**
+adjustable bed bases over Bluetooth and exposes them to **Home Assistant** and
+to a built-in web page: flat and memory positions, head / feet / pillow
+motors, vibration, and the under-bed light.
 
-**Status: scaffold.** The Bluetooth protocol has not been confirmed on this
-bed yet, including whether it is BLE or Bluetooth Classic (the working
-assumption is Classic). Both paths are scaffolded. Command strings and UUIDs
-are unverified placeholders, and nothing here has been compiled or run
-against a bed.
+**Status: working on one bed.** The protocol was reverse-engineered against a
+real Prodigy 2.0 and the firmware pairs with it and controls it. A second bed
+on the same ESP32 is supported but has not been paired yet. A few commands are
+only partly confirmed; see [docs/protocol.md](docs/protocol.md).
+
+## How the bed talks
+
+- **Bluetooth Classic**, serial port profile, not BLE. The base shows up as
+  `LP BED CONTROL`.
+- Each command is a remote-button press: `E5 FE 16` + a 32-bit button word +
+  a checksum. Motors are hold-to-move (resend every 100 ms); presets need one
+  short press.
+- The bed answers every frame with a status reply that carries the light
+  state. It does **not** report position or vibration level.
+- The bed only accepts a new pairing for a few minutes after a power cycle,
+  and takes one connection at a time.
+
+The full frame format and the table of confirmed commands are in
+[docs/protocol.md](docs/protocol.md).
 
 ## Layout
 
 | Path | What |
 |---|---|
-| [tools/bedtool.py](tools/bedtool.py) | Laptop-side tool: Classic serial console, BLE scan / GATT dump / console |
-| [docs/protocol.md](docs/protocol.md) | Protocol notes: BLE-or-Classic test, leads, capture procedure, tables to fill in |
-| [esphome/bed_classic.yaml](esphome/bed_classic.yaml) | Firmware, Bluetooth Classic variant |
-| [esphome/bed.yaml](esphome/bed.yaml) | Firmware, BLE variant |
-| [esphome/packages/](esphome/packages/) | Shared config: entities per bed, one transport per Bluetooth flavour |
-| [esphome/components/bt_spp_client/](esphome/components/bt_spp_client/) | ESPHome component: Bluetooth Classic serial client |
-| `captures/` | Session logs written by bedtool |
+| [esphome/bed_classic.yaml](esphome/bed_classic.yaml) | The firmware config: two bed slots |
+| [esphome/packages/base.yaml](esphome/packages/base.yaml) | Board, Wi-Fi, web page, and the button words |
+| [esphome/packages/bed_entities.yaml](esphome/packages/bed_entities.yaml) | Entities for one bed |
+| [esphome/okin.h](esphome/okin.h) | Frame builder and reply parser |
+| [esphome/components/bt_spp_client/](esphome/components/bt_spp_client/) | ESPHome component: Bluetooth Classic serial client with device discovery |
+| [docs/protocol.md](docs/protocol.md) | Protocol notes and confirmed commands |
+| [docs/SESSION_NOTES.md](docs/SESSION_NOTES.md) | Project history, decisions and open items |
+| [tools/okin_spp.py](tools/okin_spp.py) | Laptop tool: send frames to a paired bed (Windows) |
+| [tools/bedtool.py](tools/bedtool.py) | Earlier laptop tool: BLE scan / dump, generic serial console |
+| `captures/` | Session logs from the laptop tools |
 
-## Step 1 - reverse engineer from a laptop near the bed
+## Build and flash
 
-```sh
-git clone https://github.com/cd12172/prodigy-bed-esp32.git
-cd prodigy-bed-esp32
-python -m venv .venv
-.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
-pip install -r tools/requirements.txt
-```
-
-The bed accepts one connection at a time: force-close the phone app (and turn
-the phone's Bluetooth off) first.
-
-**If the bed is Bluetooth Classic** - pair it in the laptop's Bluetooth
-settings, then:
-
-```sh
-python tools/bedtool.py classic              # paired devices with MACs, and serial ports
-python tools/bedtool.py spp <MAC>            # serial console; probes RFCOMM channels 1-30
-python tools/bedtool.py spp COM5             # alternative: the COM port Windows created
-```
-
-**If the bed is BLE:**
-
-```sh
-python tools/bedtool.py scan                 # find each bed's address (unplug one to tell them apart)
-python tools/bedtool.py dump  <address>      # GATT table -> paste into docs/protocol.md
-python tools/bedtool.py listen <address>     # move the bed with the remote, watch for position data
-python tools/bedtool.py repl  <address>      # try commands
-```
-
-Not sure which? See the table at the top of [docs/protocol.md](docs/protocol.md).
-
-In either console:
-
-```
-bed> a MEM 0           send ASCII (--eol cr|lf|crlf adds a terminator)
-bed> h 04 02 00 00     send raw hex
-bed> rep 20 100 h ..   repeat a frame (hold-to-move buttons)
-bed> # head went up    note into the capture log
-bed> c                 BLE only: list / select the characteristic to write to
-```
-
-Work through the leads in [docs/protocol.md](docs/protocol.md). If none match,
-capture the official phone app with an Android HCI snoop log (procedure in the
-same file).
-
-**Safety:** keep people, pets and cables clear of the base while sending
-untested commands, and keep the original remote in reach to stop motion.
-
-## Step 2 - firmware
-
-Hardware: an original ESP32 dev board (WROOM-32), USB power, placed near the bed.
+Hardware: an original ESP32 dev board (WROOM-32). The S3, C3 and C6 have no
+Bluetooth Classic and will not work.
 
 ```sh
 pip install esphome
-copy esphome\secrets.yaml.example esphome\secrets.yaml    # then edit
+esphome run esphome/bed_classic.yaml
 ```
 
-One ESP32 controls two beds (`left` and `right`), each over its own
-connection. Pick the variant that matches the bed:
+On Windows, run this from PowerShell or cmd: the ESP-IDF toolchain installer
+refuses to run under Git Bash / MSYS.
 
-| | Classic | BLE |
-|---|---|---|
-| Config | [esphome/bed_classic.yaml](esphome/bed_classic.yaml) | [esphome/bed.yaml](esphome/bed.yaml) |
-| Per bed, set | MAC, RFCOMM channel (0 = auto), PIN | MAC |
-| Shared, set | - | service / characteristic UUIDs |
-| Board | original ESP32 only | any ESP32 with Bluetooth |
+There is no secrets file. The firmware has no built-in Wi-Fi details, API key
+or OTA password, so anyone on the same network can control the bed and update
+the board. Add `api: encryption:` and an `ota: password:` in
+[esphome/packages/base.yaml](esphome/packages/base.yaml) if you want them.
 
-Command strings for both variants are in
-[esphome/packages/base.yaml](esphome/packages/base.yaml); the entities and the
-place to decode position data are in
-[esphome/packages/bed_entities.yaml](esphome/packages/bed_entities.yaml).
+## First start
 
-```sh
-esphome run esphome/bed_classic.yaml      # or esphome/bed.yaml
-```
+1. **Wi-Fi.** With no network stored, the board opens an open hotspot called
+   `Bed Setup`. Join it and browse to `http://192.168.4.1`. In the Setup
+   section enter the Wi-Fi name and password and press "Join Wi-Fi". The page
+   shows the result and the board's new IP address; the details are stored on
+   the board.
+2. **Pairing.** Each slot searches for an `LP BED CONTROL`, remembers the
+   first one no other slot has, and retries the connection every 10 seconds.
+   Close the bed's phone app, then power-cycle the bed: the next retry pairs,
+   with no PIN. "Bed 1 connected" turns on. The pairing survives reboots.
+3. **Home Assistant.** Add an ESPHome device by the board's address. No key
+   is needed.
 
-The Classic variant relies on a component written for this project
-([esphome/components/bt_spp_client/](esphome/components/bt_spp_client/)),
-since ESPHome has no Bluetooth Classic client. It is untested; expect to debug
-it on first flash. Before flashing, remove the bed's pairing from the laptop
-and phone, or they may hold the bed's only connection.
+"Setup hotspot at boot" (on by default) brings the hotspot up a few seconds
+after boot whenever Wi-Fi has not connected; switched off, it waits a minute.
+"Forget bed" drops a slot's bed and its pairing and searches again.
 
-Home Assistant discovers the device (Settings -> Devices -> ESPHome) and asks
-for the API key from `secrets.yaml`.
+## Entities
 
-### Entities
-
-Each of these exists once per bed, prefixed `Left` / `Right`
-(e.g. `button.bed_left_flat`).
+Once per bed, prefixed `Bed 1` / `Bed 2`:
 
 | Entity | Type | Notes |
 |---|---|---|
-| Flat, Memory 1-4, Stop | button | |
-| Head vibration, Foot vibration | number 0-10 | 0 = off |
-| Head position, Foot position | sensor (%) | unknown until notifications are decoded |
+| Flat, Memory 1-4 | button | Memory 3 is probably the remote's Snore |
+| Head / Feet / Pillow up and down | button | each press moves for one second |
+| Head / Foot vibration up and down, Vibration wave | button | one step per press |
+| Under-bed light | switch | follows the bed's real state |
+| Stop | button | **untested command word**; do not rely on it |
 | Connected | binary_sensor | |
-| Last received | text_sensor | raw hex, for debugging |
+| Address, Status raw, Vibration wave mode | diagnostic | |
+| Forget bed | button | |
 
-Actions `esphome.bed_left_send_ascii` / `esphome.bed_left_send_hex` (and the
-`right` equivalents) send arbitrary payloads from Home Assistant (Developer Tools -> Actions), which is handy for
-testing without reflashing.
+The action `esphome.bed_bed1_press` (and `bed2`) sends any button word for
+`hold_ms` milliseconds, e.g. word `1`, hold_ms `3000` raises the head for
+three seconds.
 
-### Example automation
+A command sent while a preset is still travelling stops the bed instead of
+starting the new move, so wait for travel to finish or send twice.
 
-```yaml
-automation:
-  - alias: Beds flat at wake-up
-    trigger:
-      - platform: time
-        at: "06:30:00"
-    action:
-      - action: button.press
-        target:
-          entity_id:
-            - button.bed_left_flat
-            - button.bed_right_flat
-      - action: number.set_value
-        target:
-          entity_id: number.bed_left_head_vibration
-        data:
-          value: 0
-```
+## Safety
 
-## Roadmap
+Keep people, pets and cables clear of the base when sending commands,
+especially untested ones, and keep the original remote in reach.
 
-- [ ] Settle BLE vs Classic; record address, and GATT table or RFCOMM channel
-- [ ] Get the matching firmware variant to compile and connect
-- [ ] Confirm flat / memory / stop commands
-- [ ] Confirm vibration commands
-- [ ] Find out whether position is reported; decode it or fall back to timed estimates
-- [ ] Head / foot up-down as `cover` entities
-- [ ] Under-bed light, if fitted
+## Not done yet
+
+- Confirm a real "stop" command.
+- Vibration on / off as single buttons (needs the number of levels).
+- Position estimates from motor run time (the bed reports no position).
+- Pair and test the second bed.

@@ -2,6 +2,9 @@
 esphome/.esphome/
 **/.esphome/
 
+# Real Wi-Fi / API secrets and bed addresses; this repo is public.
+esphome/secrets.yaml
+
 # Python
 __pycache__/
 *.pyc

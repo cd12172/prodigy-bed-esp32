@@ -12,7 +12,7 @@ bases and exposes them to Home Assistant: triggers to move to memory
 positions, start/stop vibration, and position sensors if the bed reports
 position.
 
-## Status
+## Status at first handoff (historical)
 
 Scaffold only. Nothing has been compiled, flashed, or tried against a bed.
 
@@ -23,14 +23,52 @@ Scaffold only. Nothing has been compiled, flashed, or tried against a bed.
 - `esphome/components/bt_spp_client/`: C++ written from memory of the ESP-IDF
   SPP API, never compiled. Expect compile errors and logic bugs.
 
+## Progress 2026-11-27 (laptop at the bed)
+
+- The beds are Bluetooth Classic, name `LP BED CONTROL`, pairable only for a
+  few minutes after a power cycle. One bed (the owner's, "Chris bed") is
+  paired with the laptop; the other is not paired yet, by the owner's choice.
+- The command protocol is worked out and most buttons are confirmed; see the
+  Result and Confirmed commands sections of `docs/protocol.md`.
+  `tools/okin_spp.py` reproduces every test.
+- No position feedback. The reply frame does report light on/off and a wave
+  mode byte.
+- Firmware rewritten for the confirmed protocol, compiled (ESPHome 2026.11.1,
+  must be run from PowerShell, not Git Bash) and flashed over USB (COM5).
+  `esphome/bed_classic.yaml` is the only variant; the BLE one was deleted.
+  - Two slots, "Bed 1" and "Bed 2". Each finds an `LP BED CONTROL` by
+    Bluetooth inquiry, stores its address in flash and retries the connection
+    every 10 s. On first boot both beds were found and assigned.
+  - Pairing works: power-cycle the bed and the next retry pairs (no PIN). The
+    pairing survives reboots and reflashes. Bed 1 (the owner's bed) is paired
+    and controlled from the ESP32; Bed 2 is found but not yet power-cycled.
+  - Web page (ESPHome web_server v3, served locally) with a section per bed
+    and a Setup section: Wi-Fi name / password / "Join Wi-Fi", IP address,
+    and a "Setup hotspot at boot" switch. The open "Bed Setup" hotspot
+    (http://192.168.4.1) comes up 3 s after boot when Wi-Fi is not connected,
+    or after 1 min with the switch off.
+  - No secrets in the firmware, at the owner's request: no API encryption
+    key, no OTA password, no built-in Wi-Fi details (they are stored on the
+    board). `esphome/secrets.yaml` is no longer read.
+  - In Home Assistant as ESPHome device "Bed" (added by the boss session by
+    host, no key). Entity ids look like `button.bed_bed_1_flat`. Renaming the
+    slots would change them; tell boss first. No area, dashboard or
+    automations yet.
+  - Still open: the "stop" button uses an untested word; iPad taps on the
+    web page were unreliable on the old layout and not re-checked on v3;
+    position sensors were removed (the bed reports none) and estimating them
+    from run time is not built.
+
 ## Decisions made
 
 - **ESPHome on the esp-idf framework, native API** to Home Assistant (no
   MQTT). Chosen for free HA entities, OTA and logging.
 - **Two beds on one ESP32**, ids `left` and `right`. Add a second board only
   if range is a problem. Which physical bed is left/right is not decided.
-- **Both Bluetooth flavours are scaffolded** because it is not known which
-  the bed uses. The owner believes it is **Bluetooth Classic**, not BLE.
+- **The bed is Bluetooth Classic (found 2026-11-27).** Both bases show up in
+  a Classic inquiry as `LP BED CONTROL` and expose Serial Port Profile; see
+  the Result in `docs/protocol.md`. The BLE variant is kept until the serial
+  protocol is confirmed, then can be deleted.
   - Classic: `esphome/bed_classic.yaml` + custom `bt_spp_client` component.
   - BLE: `esphome/bed.yaml` + ESPHome `ble_client`.
   - Entities are shared (`packages/bed_entities.yaml`); each transport
@@ -55,7 +93,7 @@ Scaffold only. Nothing has been compiled, flashed, or tried against a bed.
 - Whether one ESP32 can hold two Classic SPP connections alongside Wi-Fi
   reliably.
 
-## Next steps on the laptop
+## Next steps on the laptop (historical; done or superseded, see Progress above)
 
 1. `pip install -r tools/requirements.txt` and `pip install esphome`.
 2. Settle BLE vs Classic using the table at the top of `docs/protocol.md`.
@@ -93,19 +131,13 @@ Scaffold only. Nothing has been compiled, flashed, or tried against a bed.
 
 ## Secrets
 
-**`esphome/secrets.yaml` is currently NOT git-ignored.** The owner removed the
-ignore rule on 2026-11-27 while the file held no real secrets. The repo is
-public, so before putting a real Wi-Fi password, API encryption key or OTA
-password into that file, add the rule back to `.gitignore`:
+The firmware no longer reads `esphome/secrets.yaml` (owner's choice,
+2026-11-27): no Wi-Fi details, API key or OTA password are built in. The file
+is git-ignored again in case it comes back, and `secrets.yaml.example` was
+removed. Keep bed MAC addresses and home network details out of this public
+repo.
 
-```
-esphome/secrets.yaml
-```
-
-and check `git status` shows the file as untracked-and-ignored, not staged. If
-it was ever committed, run `git rm --cached esphome/secrets.yaml` as well.
-
-The same edit removed the ignore rules for raw capture files in `captures/`
-(`*.log`, `*.pcap*`, `btsnoop*`). An Android HCI snoop log records traffic
-from every Bluetooth device the phone talked to, so think before committing
-one; the text session logs written by bedtool are fine to commit.
+`captures/` is committed, minus one log from a mistaken connection to an
+unrelated device. An Android HCI snoop log records traffic from every
+Bluetooth device the phone talked to, so think before committing one; the
+text session logs written by the tools are fine.

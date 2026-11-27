@@ -1,12 +1,37 @@
-# Home Assistant entities for one bed, independent of the Bluetooth flavour.
-# vars: bed_id (e.g. left), bed_name (e.g. "Left")
+# Home Assistant entities for one bed.
+# vars: bed_id (e.g. bed1), bed_name (e.g. "Bed 1")
 #
-# Contract with the transport package (transport_ble.yaml / transport_classic.yaml):
-#   transport provides  scripts  ${bed_id}_send_ascii(command), ${bed_id}_send_hex(hex)
-#   transport calls     script   ${bed_id}_rx(data)   for every chunk received
-#   transport publishes binary_sensor ${bed_id}_connected
+# The main config must define a bt_spp_client with id ${bed_id}_spp that
+#   publishes binary_sensor ${bed_id}_connected on connect / disconnect, and
+#   calls script ${bed_id}_rx(data) for every chunk received.
+#
+# The bed reports no position. Its reply to every frame carries the light
+# state and a vibration wave-mode byte; those are decoded in ${bed_id}_rx.
 
 script:
+  # Press a button: send its frame every 100 ms for `frames` frames, then four
+  # release frames. A second press while a preset is travelling stops the bed.
+  - id: ${bed_id}_press
+    mode: queued
+    max_runs: 10
+    parameters:
+      word: int
+      frames: int
+    then:
+      - logger.log:
+          format: "${bed_id} press 0x%08X x%d"
+          args: ["(unsigned) word", "frames"]
+      - repeat:
+          count: !lambda "return frames < 1 ? 1 : frames;"
+          then:
+            - lambda: id(${bed_id}_spp).write(okin_frame((uint32_t) word));
+            - delay: 100ms
+      - repeat:
+          count: 4
+          then:
+            - lambda: id(${bed_id}_spp).write(okin_frame(0));
+            - delay: 100ms
+
   # Everything the bed sends arrives here as raw bytes in a std::string.
   - id: ${bed_id}_rx
     mode: queued
@@ -15,99 +40,272 @@ script:
       data: string
     then:
       - lambda: |-
-          std::string hexs = format_hex_pretty((const uint8_t *) data.data(), data.size());
-          ESP_LOGI("bed", "${bed_id} RX %s", hexs.c_str());
-          id(${bed_id}_last_rx).publish_state(hexs);
-          // TODO: once the frame format is known, decode position here, e.g.
-          //   id(${bed_id}_head_position).publish_state(...);
-          //   id(${bed_id}_foot_position).publish_state(...);
-          // Over Bluetooth Classic this is a byte stream: a frame may arrive
-          // split across calls, so buffer until a full frame is present.
+          static OkinParser parser;
+          static std::string last_hex;
+          for (char ch : data) {
+            if (!parser.feed((uint8_t) ch))
+              continue;
+            const uint8_t *p = parser.payload;
+            std::string hexs = format_hex_pretty(p, 5);
+            if (hexs == last_hex)
+              continue;
+            last_hex = hexs;
+            ESP_LOGI("bed", "${bed_id} status %s", hexs.c_str());
+            id(${bed_id}_last_rx).publish_state(hexs);
+            // payload 00 00 02 00 xx = light on (docs/protocol.md)
+            id(${bed_id}_light_state).publish_state((p[2] & 0x02) != 0);
+            // last byte: FF = no wave mode, otherwise the mode number
+            id(${bed_id}_wave_mode).publish_state(p[4] == 0xFF ? 0 : p[4]);
+          }
+
+interval:
+  # Poll with a release frame so the light state follows the remote and the app.
+  - interval: 10s
+    then:
+      - if:
+          condition:
+            and:
+              - binary_sensor.is_on: ${bed_id}_connected
+              - not:
+                  script.is_running: ${bed_id}_press
+          then:
+            - lambda: id(${bed_id}_spp).write(okin_frame(0));
+
+api:
+  # esphome.bed_${bed_id}_press in HA: any button word, held for hold_ms.
+  # e.g. word 1, hold_ms 3000 = head up for three seconds.
+  actions:
+    - action: ${bed_id}_press
+      variables:
+        word: int
+        hold_ms: int
+      then:
+        - script.execute:
+            id: ${bed_id}_press
+            word: !lambda "return word;"
+            frames: !lambda "return hold_ms / 100;"
+
+web_server:
+  # One section per bed on the web page.
+  sorting_groups:
+    - id: ${bed_id}_group
+      name: "${bed_name}"
 
 binary_sensor:
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 1
     id: ${bed_id}_connected
     name: "${bed_name} connected"
     device_class: connectivity
     entity_category: diagnostic
+  - platform: template
+    id: ${bed_id}_light_state
+    internal: true
 
 text_sensor:
-  # Last raw data from the bed, as hex. Watch this (or the device log) while
-  # moving the bed to find out whether it reports position at all.
+  # Bluetooth address of the bed in this slot, or "searching".
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 90
+    name: "${bed_name} address"
+    entity_category: diagnostic
+    update_interval: 15s
+    lambda: "return id(${bed_id}_spp).address_str();"
+  # Last distinct status payload from the bed, as hex.
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 91
     id: ${bed_id}_last_rx
-    name: "${bed_name} last received"
+    name: "${bed_name} status raw"
     entity_category: diagnostic
 
 sensor:
-  # Stay unknown until ${bed_id}_rx decodes something.
   - platform: template
-    id: ${bed_id}_head_position
-    name: "${bed_name} head position"
-    unit_of_measurement: "%"
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 80
+    id: ${bed_id}_wave_mode
+    name: "${bed_name} vibration wave mode"
     accuracy_decimals: 0
-    icon: mdi:angle-acute
+    icon: mdi:sine-wave
+    entity_category: diagnostic
 
+switch:
+  # The bed only has a toggle; the reported state decides whether to send it.
   - platform: template
-    id: ${bed_id}_foot_position
-    name: "${bed_name} foot position"
-    unit_of_measurement: "%"
-    accuracy_decimals: 0
-    icon: mdi:angle-acute
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 5
+    name: "${bed_name} under-bed light"
+    icon: mdi:lightbulb
+    lambda: "return id(${bed_id}_light_state).state;"
+    turn_on_action:
+      - if:
+          condition:
+            binary_sensor.is_off: ${bed_id}_light_state
+          then:
+            - script.execute: { id: "${bed_id}_press", word: "${word_light}", frames: 2 }
+    turn_off_action:
+      - if:
+          condition:
+            binary_sensor.is_on: ${bed_id}_light_state
+          then:
+            - script.execute: { id: "${bed_id}_press", word: "${word_light}", frames: 2 }
 
 button:
+  # Drop this slot's bed and its pairing, then search again.
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 99
+    name: "${bed_name} forget bed"
+    icon: mdi:bluetooth-off
+    entity_category: config
+    on_press:
+      - lambda: id(${bed_id}_spp).forget();
+
+  # --- presets ---------------------------------------------------------------
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 11
     name: "${bed_name} flat"
     icon: mdi:bed
     on_press:
-      - script.execute: { id: "${bed_id}_send_ascii", command: "${cmd_flat}" }
+      - script.execute: { id: "${bed_id}_press", word: "${word_flat}", frames: 5 }
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 12
     name: "${bed_name} memory 1"
     icon: mdi:numeric-1-box
     on_press:
-      - script.execute: { id: "${bed_id}_send_ascii", command: "${cmd_memory_1}" }
+      - script.execute: { id: "${bed_id}_press", word: "${word_memory_1}", frames: 5 }
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 13
     name: "${bed_name} memory 2"
     icon: mdi:numeric-2-box
     on_press:
-      - script.execute: { id: "${bed_id}_send_ascii", command: "${cmd_memory_2}" }
+      - script.execute: { id: "${bed_id}_press", word: "${word_memory_2}", frames: 5 }
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 14
     name: "${bed_name} memory 3"
     icon: mdi:numeric-3-box
     on_press:
-      - script.execute: { id: "${bed_id}_send_ascii", command: "${cmd_memory_3}" }
+      - script.execute: { id: "${bed_id}_press", word: "${word_memory_3}", frames: 5 }
   - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 15
     name: "${bed_name} memory 4"
     icon: mdi:numeric-4-box
     on_press:
-      - script.execute: { id: "${bed_id}_send_ascii", command: "${cmd_memory_4}" }
+      - script.execute: { id: "${bed_id}_press", word: "${word_memory_4}", frames: 5 }
   - platform: template
-    name: "${bed_name} stop"
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 16
+    name: "${bed_name} stop"   # UNTESTED word, see base.yaml
     icon: mdi:stop
     on_press:
-      - script.execute: { id: "${bed_id}_send_ascii", command: "${cmd_stop}" }
+      - script.execute: { id: "${bed_id}_press", word: "${word_stop}", frames: 2 }
 
-number:
-  # Level 0 = off. Optimistic: the bed's real state is not read back yet.
+  # --- motors: each press moves for nudge_frames x 100 ms --------------------
   - platform: template
-    name: "${bed_name} head vibration"
-    icon: mdi:vibrate
-    min_value: 0
-    max_value: 10
-    step: 1
-    optimistic: true
-    set_action:
-      - script.execute:
-          id: ${bed_id}_send_ascii
-          command: !lambda 'return std::string("${cmd_vibe_head_prefix}") + to_string((int) x);'
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 17
+    name: "${bed_name} head up"
+    icon: mdi:arrow-up-bold
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_head_up}", frames: "${nudge_frames}" }
   - platform: template
-    name: "${bed_name} foot vibration"
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 18
+    name: "${bed_name} head down"
+    icon: mdi:arrow-down-bold
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_head_down}", frames: "${nudge_frames}" }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 19
+    name: "${bed_name} feet up"
+    icon: mdi:arrow-up-bold
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_feet_up}", frames: "${nudge_frames}" }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 20
+    name: "${bed_name} feet down"
+    icon: mdi:arrow-down-bold
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_feet_down}", frames: "${nudge_frames}" }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 21
+    name: "${bed_name} pillow up"
+    icon: mdi:arrow-up-bold
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_pillow_up}", frames: "${nudge_frames}" }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 22
+    name: "${bed_name} pillow down"
+    icon: mdi:arrow-down-bold
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_pillow_down}", frames: "${nudge_frames}" }
+
+  # --- vibration: one step per press -----------------------------------------
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 23
+    name: "${bed_name} head vibration up"
     icon: mdi:vibrate
-    min_value: 0
-    max_value: 10
-    step: 1
-    optimistic: true
-    set_action:
-      - script.execute:
-          id: ${bed_id}_send_ascii
-          command: !lambda 'return std::string("${cmd_vibe_foot_prefix}") + to_string((int) x);'
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_vibe_head_up}", frames: 2 }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 24
+    name: "${bed_name} head vibration down"
+    icon: mdi:vibrate-off
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_vibe_head_down}", frames: 2 }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 25
+    name: "${bed_name} foot vibration up"
+    icon: mdi:vibrate
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_vibe_foot_up}", frames: 2 }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 26
+    name: "${bed_name} foot vibration down"
+    icon: mdi:vibrate-off
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_vibe_foot_down}", frames: 2 }
+  - platform: template
+    web_server:
+      sorting_group_id: ${bed_id}_group
+      sorting_weight: 27
+    name: "${bed_name} vibration wave"
+    icon: mdi:sine-wave
+    on_press:
+      - script.execute: { id: "${bed_id}_press", word: "${word_vibe_wave}", frames: 2 }
