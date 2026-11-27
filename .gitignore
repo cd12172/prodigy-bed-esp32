@@ -1,6 +1,5 @@
 # ESPHome
 esphome/.esphome/
-esphome/secrets.yaml
 **/.esphome/
 
 # Python

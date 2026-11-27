@@ -93,5 +93,19 @@ Scaffold only. Nothing has been compiled, flashed, or tried against a bed.
 
 ## Secrets
 
-`esphome/secrets.yaml` is git-ignored. Never commit the Wi-Fi password, API
-encryption key or OTA password; the repo is public.
+**`esphome/secrets.yaml` is currently NOT git-ignored.** The owner removed the
+ignore rule on 2026-11-27 while the file held no real secrets. The repo is
+public, so before putting a real Wi-Fi password, API encryption key or OTA
+password into that file, add the rule back to `.gitignore`:
+
+```
+esphome/secrets.yaml
+```
+
+and check `git status` shows the file as untracked-and-ignored, not staged. If
+it was ever committed, run `git rm --cached esphome/secrets.yaml` as well.
+
+The same edit removed the ignore rules for raw capture files in `captures/`
+(`*.log`, `*.pcap*`, `btsnoop*`). An Android HCI snoop log records traffic
+from every Bluetooth device the phone talked to, so think before committing
+one; the text session logs written by bedtool are fine to commit.
