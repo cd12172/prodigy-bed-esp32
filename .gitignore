@@ -1,0 +1,23 @@
+# ESPHome
+esphome/.esphome/
+esphome/secrets.yaml
+**/.esphome/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Raw Android HCI snoop logs can contain traffic from every BT device on the
+# phone. Keep them local; commit the distilled notes in docs/protocol.md instead.
+captures/*.log
+captures/*.cfa
+captures/*.pcap
+captures/*.pcapng
+captures/btsnoop*

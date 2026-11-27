@@ -1,0 +1,107 @@
+# ESPHome firmware: one ESP32 <-> two Leggett & Platt Prodigy 2.0 bases over
+# BLE, exposed to Home Assistant through the native API.
+#
+# STATUS: scaffold. The MACs, UUIDs and every command string below are
+# placeholders / unverified leads. Fill them in from docs/protocol.md as the
+# protocol is confirmed with tools/bedtool.py.
+#
+#   esphome run esphome/bed.yaml
+
+substitutions:
+  name: bed
+  friendly_name: Bed
+
+  # --- from `bedtool.py dump` (same for both beds) ----------------------------
+  # Defaults are the UNVERIFIED "L&P Gen2" lead (see docs/protocol.md). If the
+  # bed has separate write and notify characteristics, set them separately.
+  service_uuid: "45e25100-3171-4cfc-ae89-1d83cf8d8071"
+  write_char_uuid: "45e25101-3171-4cfc-ae89-1d83cf8d8071"
+  notify_char_uuid: "45e25101-3171-4cfc-ae89-1d83cf8d8071"
+
+  # --- commands (ASCII). UNVERIFIED placeholders ------------------------------
+  cmd_flat: "MEM 0"
+  cmd_memory_1: "MEM 1"
+  cmd_memory_2: "MEM 2"
+  cmd_memory_3: "MEM 3"
+  cmd_memory_4: "MEM 4"
+  cmd_stop: "STOP"
+  cmd_vibe_head_prefix: "MVI 0:"   # + level 0..10
+  cmd_vibe_foot_prefix: "MVI 1:"   # + level 0..10
+
+# One entry per bed; MACs from `bedtool.py scan`. For a single bed, delete the
+# `right` entry here and the right_* actions under `api:`. ESPHome allows up
+# to 3 BLE connections per ESP32.
+packages:
+  left: !include
+    file: packages/bed_unit.yaml
+    vars:
+      bed_id: left
+      bed_name: "Left"
+      bed_mac: "00:00:00:00:00:01"
+  right: !include
+    file: packages/bed_unit.yaml
+    vars:
+      bed_id: right
+      bed_name: "Right"
+      bed_mac: "00:00:00:00:00:02"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  # Use an original ESP32 (WROOM/WROVER), not S2. It is the only family that
+  # could also do Bluetooth Classic if the bed turns out not to be BLE.
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+api:
+  encryption:
+    key: !secret api_key
+  # Exposed in HA as esphome.bed_left_send_ascii etc. Lets you try commands
+  # from Developer Tools -> Actions without reflashing.
+  actions:
+    - action: left_send_ascii
+      variables:
+        command: string
+      then:
+        - script.execute:
+            id: left_send_ascii
+            command: !lambda "return command;"
+    - action: left_send_hex
+      variables:
+        hex: string
+      then:
+        - script.execute:
+            id: left_send_hex
+            hex: !lambda "return hex;"
+    - action: right_send_ascii
+      variables:
+        command: string
+      then:
+        - script.execute:
+            id: right_send_ascii
+            command: !lambda "return command;"
+    - action: right_send_hex
+      variables:
+        hex: string
+      then:
+        - script.execute:
+            id: right_send_hex
+            hex: !lambda "return hex;"
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
